@@ -1,6 +1,12 @@
 import * as vscode from 'vscode';
 import WebSocket from 'ws';
-import { createConnectParams } from './gateway/constants.js';
+import {
+    createConnectParams,
+    loadDeviceIdentity,
+    buildDeviceAuthPayloadV3,
+    GATEWAY_CONNECTION_CONFIG,
+    ConnectDeviceParams
+} from './gateway/constants.js';
 
 /**
  * Gateway WebSocket 客户端
@@ -103,87 +109,200 @@ export class GatewayWSClient {
             const originUrl = this.gatewayUrl.replace(/\/$/, '');
             this.ws = new WebSocket(wsUrl, {
                 headers: {
-                    // 使用 this.gatewayUrl 作为 Origin，确保与 allowedOrigins 配置一致
                     'Origin': originUrl
                 }
             });
 
-            const timeout = setTimeout(() => {
-                if (!this.connected) {
+            const extVersion = vscode.extensions.getExtension('shenyingjun5.openclaw')
+                ?.packageJSON.version || '0.2.2';
+
+            let connectReqId: string | null = null;
+            let resolved = false;
+
+            const finish = (err?: Error) => {
+                if (resolved) return;
+                resolved = true;
+                clearTimeout(timeout);
+                if (err) {
                     this.ws?.close();
-                    reject(new Error('Connection timeout'));
+                    reject(err);
                 }
-            }, 10000);
+            };
 
-            this.ws.on('open', async () => {
+            const timeout = setTimeout(() => {
+                if (!this.connected && !resolved) {
+                    finish(new Error('Connection timeout'));
+                }
+            }, 15000);
+
+            /**
+             * 构建 device identity 并发送带签名的 connect 请求
+             */
+            const sendSignedConnect = (nonce: string) => {
+                const identity = loadDeviceIdentity();
+                if (!identity) {
+                    // 回退：无设备身份时直接发送 connect（旧版 Gateway）
+                    console.warn(
+                        '[GatewayWS] No device identity found, connecting without device auth'
+                    );
+                    sendConnectRequest();
+                    return;
+                }
+
+                const signedAtMs = Date.now();
+                const payload = buildDeviceAuthPayloadV3({
+                    deviceId: identity.deviceId,
+                    clientId: GATEWAY_CONNECTION_CONFIG.CLIENT_ID,
+                    clientMode: GATEWAY_CONNECTION_CONFIG.CLIENT_MODE,
+                    role: GATEWAY_CONNECTION_CONFIG.ROLE,
+                    scopes: GATEWAY_CONNECTION_CONFIG.SCOPES,
+                    signedAtMs,
+                    token: this.token || '',
+                    nonce,
+                    platform: process.platform,
+                    deviceFamily: ''
+                });
+
+                // Ed25519 签名
+                const crypto = require('crypto');
+                const privateKey = crypto.createPrivateKey({
+                    key: identity.privateKeyPem,
+                    format: 'pem',
+                    type: 'pkcs8'
+                });
+                const signature = crypto.sign(
+                    null,
+                    Buffer.from(payload, 'utf8'),
+                    privateKey
+                );
+                const sigB64u = signature
+                    .toString('base64')
+                    .replace(/\+/g, '-')
+                    .replace(/\//g, '_')
+                    .replace(/=+$/, '');
+
+                const deviceParams: ConnectDeviceParams = {
+                    id: identity.deviceId,
+                    publicKey: identity.publicKeyRaw,
+                    signature: sigB64u,
+                    signedAt: signedAtMs,
+                    nonce
+                };
+
+                sendConnectRequest(deviceParams);
+            };
+
+            /**
+             * 发送 connect 请求
+             */
+            const sendConnectRequest = (deviceParams?: ConnectDeviceParams) => {
+                connectReqId = this._nextId();
+                const params = createConnectParams({
+                    version: extVersion,
+                    platform: process.platform,
+                    locale: vscode.env.language || 'en-US',
+                    token: this.token,
+                    device: deviceParams
+                });
+                const connectReq: RequestFrame = {
+                    type: 'req',
+                    id: connectReqId,
+                    method: 'connect',
+                    params
+                };
+                if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+                    this.ws.send(JSON.stringify(connectReq));
+                    console.log(
+                        '[GatewayWS] Sent connect request',
+                        deviceParams ? '(with device identity)' : ''
+                    );
+                }
+            };
+
+            /**
+             * 握手消息处理器
+             *
+             * Gateway v2026.6.x 的握手流程:
+             *   1. 客户端打开 WebSocket
+             *   2. Gateway 发送 connect.challenge { nonce, ts }
+             *   3. 客户端用 Ed25519 私钥签名 nonce
+             *   4. 客户端发送带 device 字段的 connect 请求
+             *   5. Gateway 验证签名并返回 hello-ok
+             */
+            const handshakeHandler = (data: WebSocket.Data) => {
                 try {
-                    const extVersion = vscode.extensions.getExtension('shenyingjun5.openclaw')?.packageJSON.version || '0.2.2';
+                    const msg = JSON.parse(data.toString()) as MessageFrame;
 
-                    // 发送 connect 请求
-                    // 使用统一的连接配置（来自 gateway/constants.ts）
-                    const connectReq: RequestFrame = {
-                        type: 'req',
-                        id: this._nextId(),
-                        method: 'connect',
-                        params: createConnectParams({
-                            version: extVersion,
-                            platform: process.platform,
-                            locale: vscode.env.language || 'en-US',
-                            token: this.token
-                        })
-                    };
+                    // 处理 connect.challenge 事件
+                    if (
+                        msg.type === 'event' &&
+                        (msg as EventFrame).event === 'connect.challenge'
+                    ) {
+                        const eventMsg = msg as EventFrame;
+                        const nonce: string | undefined = eventMsg.payload?.nonce;
 
-                    // 等待 hello-ok
-                    const listener = (data: WebSocket.Data) => {
-                        try {
-                            const msg = JSON.parse(data.toString()) as MessageFrame;
-                            if (msg.type === 'res' && msg.id === connectReq.id) {
-                                this.ws!.off('message', listener);
-                                clearTimeout(timeout);
-
-                                if (msg.ok) {
-                                    this.connected = true;
-                                    console.log('[GatewayWS] Connected successfully');
-                                    resolve();
-                                } else {
-                                    reject(new Error(msg.error?.message || 'Connect failed'));
-                                }
-                            }
-                        } catch (err) {
-                            reject(err);
+                        if (!nonce) {
+                            finish(new Error('connect challenge missing nonce'));
+                            return;
                         }
-                    };
 
-                    if (!this.ws) {
-                        reject(new Error('WebSocket closed'));
+                        console.log(
+                            '[GatewayWS] Received connect.challenge, nonce:',
+                            nonce
+                        );
+                        sendSignedConnect(nonce);
                         return;
                     }
 
-                    this.ws.on('message', listener);
-                    this.ws.send(JSON.stringify(connectReq));
-
+                    // 处理 connect 响应
+                    if (msg.type === 'res' && msg.id === connectReqId) {
+                        clearTimeout(timeout);
+                        if (msg.ok) {
+                            this.connected = true;
+                            console.log('[GatewayWS] Connected successfully');
+                            // 移除握手处理器，切换到正常消息处理
+                            if (this.ws) {
+                                this.ws.off('message', handshakeHandler);
+                                this.ws.on('message', (d) => this._handleMessage(d));
+                            }
+                            resolve();
+                        } else {
+                            finish(
+                                new Error(msg.error?.message || 'Connect failed')
+                            );
+                        }
+                    }
                 } catch (err) {
-                    clearTimeout(timeout);
-                    reject(err);
+                    finish(err instanceof Error ? err : new Error(String(err)));
                 }
+            };
+
+            // WebSocket 打开后，等待 Gateway 先发送 connect.challenge
+            this.ws.on('open', () => {
+                console.log('[GatewayWS] WebSocket opened, waiting for challenge...');
             });
 
+            this.ws.on('message', handshakeHandler);
+
             this.ws.on('error', (err) => {
-                clearTimeout(timeout);
                 console.error('[GatewayWS] Error:', err);
-                reject(err);
+                finish(err);
             });
 
             this.ws.on('close', (code, reason) => {
-                clearTimeout(timeout);
+                if (!resolved && !this.connected) {
+                    const reasonStr = reason
+                        ? Buffer.from(reason).toString()
+                        : '';
+                    finish(
+                        new Error(
+                            `Connection closed: code=${code} reason=${reasonStr}`
+                        )
+                    );
+                }
                 this.connected = false;
                 console.log(`[GatewayWS] Closed: code=${code} reason=${reason}`);
                 this._handleDisconnect();
-            });
-
-            // 设置消息处理器（在握手之后继续监听）
-            this.ws.on('message', (data) => {
-                this._handleMessage(data);
             });
         });
     }
@@ -205,11 +324,10 @@ export class GatewayWSClient {
                 }
             } else if (msg.type === 'event') {
                 // 事件消息
-                this._emitEvent(msg.event, msg.payload);
+                this._emitEvent((msg as EventFrame).event, msg.payload);
 
                 // 特殊处理：流式输出事件
-                if (msg.event === 'agent' && msg.payload?.kind === 'output') {
-                    const runId = msg.payload.runId;
+                if ((msg as EventFrame).event === 'agent' && msg.payload?.kind === 'output') {
                     // 查找对应的 pending request（通过 runId 关联）
                     for (const [id, pending] of this.pendingRequests.entries()) {
                         if (pending.onStream) {
