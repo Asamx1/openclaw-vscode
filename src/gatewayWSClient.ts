@@ -109,6 +109,7 @@ export class GatewayWSClient {
             const originUrl = this.gatewayUrl.replace(/\/$/, '');
             this.ws = new WebSocket(wsUrl, {
                 headers: {
+                    // 使用 this.gatewayUrl 作为 Origin，确保与 allowedOrigins 配置一致
                     'Origin': originUrl
                 }
             });
